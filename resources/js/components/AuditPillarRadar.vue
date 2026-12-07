@@ -16,9 +16,9 @@ onMounted(() => {
   })
 })
 
-const cx = 130
+const cx = 160
 const cy = 115
-const maxRadius = 76
+const maxRadius = 62
 
 const rings = [0.25, 0.5, 0.75, 1]
 
@@ -96,8 +96,8 @@ const polygonPoints = computed(() =>
       {{ locale === 'id' ? 'Peta Keseimbangan 4 Pilar' : '4-Pillar Balance Radar' }}
     </p>
     <svg
-      viewBox="0 0 260 232"
-      class="mt-1 h-[200px] w-full max-w-[260px]"
+      viewBox="0 0 320 232"
+      class="mt-1 h-[200px] w-full max-w-[300px]"
       role="img"
       :aria-label="locale === 'id' ? 'Grafik radar skor empat pilar' : 'Four-pillar score radar chart'"
     >
