@@ -50,7 +50,7 @@ npm test
    - Connect a PostgreSQL `DATABASE_URL` (Neon, Supabase, or Vercel Postgres; schema in `database/postgres/schema.sql` is also auto-migrated on boot) anytime for permanent cross-device report permalinks and `/admin/leads` persistence.
    - **Vercel Environment Variables**:
      - `AUDIT_SIGNING_SECRET` (required for production: 32+ random characters for AES-256-GCM state encryption and HMAC cookies/tokens)
-     - `DATABASE_URL` (optional/recommended: PostgreSQL connection string)
+     - `DATABASE_URL` or `POSTGRES_URL` (optional/recommended: PostgreSQL connection string from Neon, Supabase, or Vercel Storage)
      - `AUDIT_ADMIN_EMAIL` & `AUDIT_ADMIN_PASSWORD` (for `/admin/leads` login)
      - `PAGESPEED_API_KEY`, `OPENROUTER_API_KEY` (or `OPENAI_API_KEY`), `LEAD_WEBHOOK_URL` (optional integrations)
      - `LEGACYA_WHATSAPP_NUMBER`, `LEGACYA_CONTACT_EMAIL` (pre-filled Legacya Sprint CTA targets)
