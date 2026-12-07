@@ -5,98 +5,9 @@
 @layer base {
   body {
     @apply bg-canvas font-sans text-ink antialiased;
-    background-image: radial-gradient(rgba(47, 79, 127, 0.08) 1px, transparent 1px);
-    background-size: 24px 24px;
   }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
-}
-
-@keyframes radar-spin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes scan-beam {
-  0% {
-    transform: translateY(-10%);
-    opacity: 0;
-  }
-  15% {
-    opacity: 0.95;
-  }
-  85% {
-    opacity: 0.95;
-  }
-  100% {
-    transform: translateY(230px);
-    opacity: 0;
-  }
-}
-
-@keyframes pulse-node {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 0.95;
-  }
-  50% {
-    transform: scale(1.35);
-    opacity: 0.45;
-  }
-}
-
-@keyframes fade-up {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes dash-flow {
-  to {
-    stroke-dashoffset: -24;
-  }
-}
-
-.animate-radar-spin {
-  transform-origin: center;
-  animation: radar-spin 7s linear infinite;
-}
-
-.animate-scan-beam {
-  animation: scan-beam 3.6s ease-in-out infinite;
-}
-
-.animate-pulse-node {
-  transform-origin: center;
-  animation: pulse-node 2.4s ease-in-out infinite;
-}
-
-.animate-fade-up {
-  animation: fade-up 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.animate-dash-flow {
-  animation: dash-flow 1.8s linear infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .animate-radar-spin,
-  .animate-scan-beam,
-  .animate-pulse-node,
-  .animate-fade-up,
-  .animate-dash-flow {
-    animation: none !important;
-  }
 }
