@@ -1,6 +1,7 @@
 import type { AdminLeadItem, AuditCategory, AuditRecord, Locale } from '@/types/audit'
 
 const UNLOCK_PREFIX = 'legacya_unlock_token:'
+const SEAL_PREFIX = 'legacya_state_seal:'
 const ADMIN_TOKEN_KEY = 'legacya_admin_token'
 
 export function resolveApiBaseUrl(): string {
@@ -29,6 +30,22 @@ export function saveUnlockToken(publicId: string, token: string): void {
 export function getUnlockToken(publicId: string): string | null {
   try {
     return window.sessionStorage.getItem(UNLOCK_PREFIX + publicId)
+  } catch {
+    return null
+  }
+}
+
+export function saveStateSeal(publicId: string, seal: string): void {
+  try {
+    window.sessionStorage.setItem(SEAL_PREFIX + publicId, seal)
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getStateSeal(publicId: string): string | null {
+  try {
+    return window.sessionStorage.getItem(SEAL_PREFIX + publicId)
   } catch {
     return null
   }
@@ -79,7 +96,7 @@ export async function createAudit(payload: {
   website_url: string
   locale: Locale
   company_fax?: string
-}): Promise<{ data: AuditRecord; meta?: { cached?: boolean } }> {
+}): Promise<{ data: AuditRecord; meta?: { cached?: boolean; state_seal?: string } }> {
   const resp = await fetch(apiUrl('/api/v1/audits'), {
     method: 'POST',
     credentials: fetchCredentialsMode(),
@@ -89,7 +106,11 @@ export async function createAudit(payload: {
     },
     body: JSON.stringify(payload),
   })
-  return parseJsonOrThrow(resp)
+  const json = await parseJsonOrThrow(resp)
+  if (json?.data?.public_id && json?.meta?.state_seal) {
+    saveStateSeal(json.data.public_id, json.meta.state_seal)
+  }
+  return json
 }
 
 export async function fetchAudit(publicId: string): Promise<{ data: AuditRecord }> {
@@ -97,6 +118,10 @@ export async function fetchAudit(publicId: string): Promise<{ data: AuditRecord 
   const token = getUnlockToken(publicId)
   if (token) {
     headers['X-Unlock-Token'] = token
+  }
+  const seal = getStateSeal(publicId)
+  if (seal) {
+    headers['X-Audit-Seal'] = seal
   }
   const resp = await fetch(apiUrl(`/api/v1/audits/${encodeURIComponent(publicId)}`), {
     method: 'GET',
@@ -117,19 +142,27 @@ export async function unlockAudit(
     sprint_interest?: string
     company_fax?: string
   },
-): Promise<{ data: AuditRecord; meta?: { unlock_token?: string } }> {
+): Promise<{ data: AuditRecord; meta?: { unlock_token?: string; state_seal?: string } }> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  }
+  const seal = getStateSeal(publicId)
+  if (seal) {
+    headers['X-Audit-Seal'] = seal
+  }
   const resp = await fetch(apiUrl(`/api/v1/audits/${encodeURIComponent(publicId)}/unlock`), {
     method: 'POST',
     credentials: fetchCredentialsMode(),
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
+    headers,
     body: JSON.stringify(payload),
   })
   const json = await parseJsonOrThrow(resp)
   if (json?.meta?.unlock_token) {
     saveUnlockToken(publicId, json.meta.unlock_token)
+  }
+  if (json?.meta?.state_seal) {
+    saveStateSeal(publicId, json.meta.state_seal)
   }
   return json
 }
@@ -139,6 +172,10 @@ export async function downloadAuditPdf(publicId: string, normalizedHost: string)
   const token = getUnlockToken(publicId)
   if (token) {
     headers['X-Unlock-Token'] = token
+  }
+  const seal = getStateSeal(publicId)
+  if (seal) {
+    headers['X-Audit-Seal'] = seal
   }
   const resp = await fetch(apiUrl(`/api/v1/audits/${encodeURIComponent(publicId)}/pdf`), {
     method: 'GET',
@@ -178,7 +215,7 @@ export async function adminLogin(email: string, password: string): Promise<{ tok
 
 export async function fetchAdminLeads(cursor?: string | null): Promise<{
   data: AdminLeadItem[]
-  meta?: { next_cursor?: string | null }
+  meta?: { next_cursor?: string | null; storage_mode?: 'postgres' | 'stateless' }
 }> {
   const token = getAdminToken()
   const path = cursor ? `/api/v1/admin/leads?cursor=${encodeURIComponent(cursor)}` : '/api/v1/admin/leads'

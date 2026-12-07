@@ -42,10 +42,17 @@ npm test
 
 ## Production Deployment Architecture
 
-`legacya-audit` is a stateful Laravel 11 (PHP 8.3) + MySQL 8 + DomPDF + Queue application paired with a Vue 3 TypeScript SPA:
+`legacya-audit` supports **100%-on-Vercel deployment out of the box** (via the self-contained Node 22 TypeScript serverless engine in `api/v1.ts` + static Vue 3 SPA in `dist-spa`), while keeping the full `Laravel 11` + `Pest` monolith intact for container/VPS deployments:
 
-1. **Full-Stack Container (Single Host - Railway, Render, Fly.io, or VPS Docker)**:
-   - Deploy directly using `Dockerfile`, `railway.json`, or `render.yaml` (`CONTAINER_ROLE=web` for the HTTP/SPA server and `CONTAINER_ROLE=worker` for `php artisan queue:work`) connected to managed MySQL 8.
-2. **Split Hosting (Frontend on Vercel / Cloudflare Pages + API on Railway / Render)**:
-   - Import the repo into **Vercel** (`vercel.json` runs `npm run build:spa` -> `dist-spa`) or **Cloudflare Pages** (Build command: `npm run build:spa`, Output directory: `dist-spa`, SPA `_redirects` included) and set `VITE_API_BASE_URL=https://your-laravel-api.example.com`.
-   - Set `CORS_ALLOWED_ORIGINS=https://your-frontend.vercel.app,https://your-frontend.pages.dev` on the Laravel API service.
+1. **Option 1 (Default - 100% on Vercel, Zero External PHP Server Required)**:
+   - Import `legacyasphere-id/legacya-audit` directly on Vercel (`vercel.json` builds `dist-spa` via `npm run build:spa`, routes `/api/v1/*` to `api/v1.ts`, and rewrites only non-`/api/` paths to `/index.html`).
+   - Works immediately in **AES-256-GCM encrypted stateless mode** with `AUDIT_SIGNING_SECRET` alone (live SSRF-safe scans, server-side `full_report` redaction, `+62` WhatsApp lead unlock, and `pdf-lib` A4 PDF downloads).
+   - Connect a PostgreSQL `DATABASE_URL` (Neon, Supabase, or Vercel Postgres; schema in `database/postgres/schema.sql` is also auto-migrated on boot) anytime for permanent cross-device report permalinks and `/admin/leads` persistence.
+   - **Vercel Environment Variables**:
+     - `AUDIT_SIGNING_SECRET` (required for production: 32+ random characters for AES-256-GCM state encryption and HMAC cookies/tokens)
+     - `DATABASE_URL` (optional/recommended: PostgreSQL connection string)
+     - `AUDIT_ADMIN_EMAIL` & `AUDIT_ADMIN_PASSWORD` (for `/admin/leads` login)
+     - `PAGESPEED_API_KEY`, `OPENROUTER_API_KEY` (or `OPENAI_API_KEY`), `LEAD_WEBHOOK_URL` (optional integrations)
+     - `LEGACYA_WHATSAPP_NUMBER`, `LEGACYA_CONTACT_EMAIL` (pre-filled Legacya Sprint CTA targets)
+2. **Option 2 (Laravel 11 Container - Railway, Render, Fly.io, or VPS Docker)**:
+   - Deploy via `Dockerfile`, `railway.json`, or `render.yaml` (`CONTAINER_ROLE=web|worker`) backed by MySQL 8 or SQLite.

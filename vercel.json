@@ -3,9 +3,18 @@
   "framework": null,
   "buildCommand": "npm run build:spa",
   "outputDirectory": "dist-spa",
+  "functions": {
+    "api/v1.ts": {
+      "maxDuration": 30
+    }
+  },
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/api/v1/(.*)",
+      "destination": "/api/v1?__path=$1"
+    },
+    {
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]

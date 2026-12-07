@@ -1,0 +1,301 @@
+import fs from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+import {
+  analyzeSeoAndGeo,
+  createAuditApiHandler,
+  isPublicIpAddress,
+  sealAuditState,
+  ssrfSafeFetchText,
+  type StoredAuditRecord,
+  unsealAuditState,
+  validateAndResolveUrl,
+} from '../../../api/v1'
+
+function createMockReqRes(options: {
+  method: string
+  url: string
+  body?: unknown
+  headers?: Record<string, string>
+}) {
+  const headers: Record<string, string> = {}
+  for (const [k, v] of Object.entries(options.headers || {})) {
+    headers[k.toLowerCase()] = v
+  }
+
+  const req = {
+    method: options.method,
+    url: options.url,
+    headers,
+    body: options.body,
+    socket: { remoteAddress: '203.0.113.50' },
+  } as unknown as IncomingMessage & { body?: unknown }
+
+  const respHeaders = new Map<string, string | string[]>()
+  const chunks: Buffer[] = []
+  let statusCode = 200
+
+  const res = {
+    get statusCode() {
+      return statusCode
+    },
+    set statusCode(val: number) {
+      statusCode = val
+    },
+    setHeader(name: string, val: string | string[]) {
+      respHeaders.set(name.toLowerCase(), val)
+    },
+    getHeader(name: string) {
+      return respHeaders.get(name.toLowerCase())
+    },
+    end(chunk?: string | Buffer | Uint8Array) {
+      if (chunk) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      }
+    },
+  } as unknown as ServerResponse
+
+  return {
+    req,
+    res,
+    getStatus: () => statusCode,
+    getHeaders: () => respHeaders,
+    getBuffer: () => Buffer.concat(chunks),
+    getJson: () => JSON.parse(Buffer.concat(chunks).toString('utf8')),
+  }
+}
+
+describe('Vercel Serverless API v1 (100% Vercel Node Runtime)', () => {
+  it('blocks private/loopback/metadata IPs, unsafe schemes/ports, and private redirects in SSRF validator', async () => {
+    const publicDns = async () => ['93.184.216.34']
+    const ok = await validateAndResolveUrl('kliniksenyum.co.id', publicDns)
+    expect(ok.url).toBe('https://kliniksenyum.co.id/')
+
+    for (const blockedIp of [
+      '127.0.0.1',
+      '10.0.0.5',
+      '172.16.4.1',
+      '192.168.1.1',
+      '100.64.0.10',
+      '169.254.169.254',
+      '::1',
+      'fd00::1',
+      'fe80::1',
+      '::ffff:169.254.169.254',
+    ]) {
+      expect(isPublicIpAddress(blockedIp)).toBe(false)
+      await expect(validateAndResolveUrl('https://target.co.id', async () => [blockedIp])).rejects.toMatchObject({
+        errorCode: 'private_ip',
+      })
+    }
+
+    await expect(validateAndResolveUrl('file:///etc/passwd', publicDns)).rejects.toMatchObject({
+      errorCode: 'invalid_scheme',
+    })
+    await expect(validateAndResolveUrl('https://target.co.id:8080/', publicDns)).rejects.toMatchObject({
+      errorCode: 'invalid_port',
+    })
+
+    // Redirect hop to AWS/Vercel metadata IP must be blocked
+    const redirectFetch = (async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.startsWith('https://public.co.id')) {
+        return new Response('', { status: 302, headers: { location: 'http://meta.internal.net/latest' } })
+      }
+      return new Response('secret', { status: 200, headers: { 'content-type': 'text/plain' } })
+    }) as typeof fetch
+
+    await expect(
+      ssrfSafeFetchText('https://public.co.id/', {
+        fetchImpl: redirectFetch,
+        dnsResolver: async (host) => (host === 'meta.internal.net' ? ['169.254.169.254'] : ['93.184.216.34']),
+      }),
+    ).rejects.toMatchObject({ errorCode: 'private_ip' })
+  })
+
+  it('evaluates 14 SEO/GEO/conversion checks deterministically and strips untrusted script tags', () => {
+    const html = `<!doctype html><html lang="id"><head>
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Klinik Gigi Senyum Bekasi - Perawatan Modern <script>alert(1)</script></title>
+      <meta name="description" content="Klinik gigi keluarga dan ortodonti modern di Bekasi dengan booking WhatsApp 24 jam dan dokter spesialis berpengalaman.">
+      <link rel="canonical" href="https://kliniksenyum.co.id/">
+      <meta property="og:title" content="Klinik Gigi Senyum">
+      <meta property="og:image" content="https://kliniksenyum.co.id/og.webp">
+      <script type="application/ld+json">{"@type":["MedicalClinic","LocalBusiness"]}</script>
+    </head><body>
+      <h1>Perawatan Gigi Modern Bekasi</h1>
+      <h2>Layanan Unggulan</h2>
+      <img src="/hero.webp" loading="lazy">
+      <form><button>Book</button></form>
+      <a href="https://wa.me/628123456789">WhatsApp</a>
+    </body></html>`
+
+    const res = analyzeSeoAndGeo(
+      { finalUrl: 'https://kliniksenyum.co.id/', status: 200, body: html, durationMs: 280 },
+      { status: 200, body: 'User-agent: *\nAllow: /\nSitemap: https://kliniksenyum.co.id/sitemap.xml' },
+      { status: 200, body: '# Klinik Gigi Senyum\nKlinik gigi dan ortodonti modern di Bekasi Selatan.' },
+      { available: false, source: 'heuristic_fallback', mobile_score: null, desktop_score: null, lcp_ms: null, cls: null },
+      'id',
+    )
+
+    expect(res.checks).toHaveLength(14)
+    expect(res.scores.seo).toBe(100)
+    expect(res.scores.geo_ai).toBe(100)
+    expect(res.scores.conversion).toBe(100)
+    expect(res.signals.title).not.toContain('<script>')
+  })
+
+  it('encrypts full_report with AES-256-GCM in stateless seals, gates unlock, generates pdf-lib bytes, and serves stateless admin leads', async () => {
+    const secret = 'test-signing-secret-32-chars-minimum!!'
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/robots.txt')) {
+        return new Response('User-agent: *\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } })
+      }
+      if (url.endsWith('/llms.txt')) {
+        return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain' } })
+      }
+      return new Response(
+        '<!doctype html><html lang="id"><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Kopi Nusantara Roastery Jakarta</title><meta name="description" content="Roastery kopi spesialti dan suplai biji kopi komersial untuk kafe, hotel, dan restoran di seluruh Indonesia."></head><body><h1>Kopi Spesialti B2B</h1><h2>Katalog</h2><a href="https://wa.me/62811223344">WhatsApp</a></body></html>',
+        { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+      )
+    }) as typeof fetch
+
+    const handler = createAuditApiHandler({
+      env: {
+        AUDIT_SIGNING_SECRET: secret,
+        AUDIT_ADMIN_EMAIL: 'yoga@legacyasphere.com',
+        AUDIT_ADMIN_PASSWORD: 'admin-strong-password',
+      },
+      fetchImpl: mockFetch,
+      dnsResolver: async () => ['93.184.216.34'],
+    })
+
+    // 1. Create audit (stateless mode - no DATABASE_URL)
+    const createCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/audits',
+      body: {
+        brand_name: 'Kopi Nusantara',
+        category: 'fnb',
+        website_url: 'kopinusantara.co.id',
+        locale: 'id',
+      },
+    })
+    await handler(createCall.req, createCall.res)
+    expect(createCall.getStatus()).toBe(202)
+    const createdJson = createCall.getJson()
+    expect(createdJson.data.full_report).toBeUndefined()
+    expect(createdJson.meta.storage_mode).toBe('stateless')
+
+    const publicId: string = createdJson.data.public_id
+    const stateSeal: string = createdJson.meta.state_seal
+    expect(stateSeal).toMatch(/^v1\./)
+    // Ciphertext must NOT leak plaintext check keys or executive summary
+    expect(stateSeal).not.toContain('seo_title_tag')
+    expect(unsealAuditState(stateSeal, 'wrong-secret')).toBeNull()
+    const decrypted = unsealAuditState(stateSeal, secret) as StoredAuditRecord
+    expect(decrypted.full_report?.checks).toHaveLength(14)
+    expect(unsealAuditState(sealAuditState(decrypted, secret), secret)?.public_id).toBe(publicId)
+
+    // 2. Locked GET strips full_report, and locked PDF returns 403
+    const lockedShow = createMockReqRes({
+      method: 'GET',
+      url: `/api/v1?__path=audits/${publicId}`,
+      headers: { 'x-audit-seal': stateSeal },
+    })
+    await handler(lockedShow.req, lockedShow.res)
+    expect(lockedShow.getStatus()).toBe(200)
+    expect(lockedShow.getJson().data.is_unlocked_for_viewer).toBe(false)
+    expect(lockedShow.getJson().data.full_report).toBeUndefined()
+
+    const lockedPdf = createMockReqRes({
+      method: 'GET',
+      url: `/api/v1/audits/${publicId}/pdf`,
+      headers: { 'x-audit-seal': stateSeal },
+    })
+    await handler(lockedPdf.req, lockedPdf.res)
+    expect(lockedPdf.getStatus()).toBe(403)
+
+    // 3. Unlock with Indonesian 0812 number -> normalized to +62812...
+    const unlockCall = createMockReqRes({
+      method: 'POST',
+      url: `/api/v1/audits/${publicId}/unlock`,
+      headers: { 'x-audit-seal': stateSeal },
+      body: {
+        contact_name: 'Budi Santoso',
+        company_name: 'PT Kopi Nusantara',
+        whatsapp: '0812-3456-7890',
+      },
+    })
+    await handler(unlockCall.req, unlockCall.res)
+    expect(unlockCall.getStatus()).toBe(200)
+    const unlockedJson = unlockCall.getJson()
+    expect(unlockedJson.meta.whatsapp_e164).toBe('+6281234567890')
+    expect(unlockedJson.data.is_unlocked_for_viewer).toBe(true)
+    expect(unlockedJson.data.full_report.checks).toHaveLength(14)
+    const unlockToken: string = unlockedJson.meta.unlock_token
+
+    // 4. Download PDF via pdf-lib with X-Unlock-Token + X-Audit-Seal
+    const pdfCall = createMockReqRes({
+      method: 'GET',
+      url: `/api/v1/audits/${publicId}/pdf`,
+      headers: {
+        'x-unlock-token': unlockToken,
+        'x-audit-seal': unlockedJson.meta.state_seal,
+      },
+    })
+    await handler(pdfCall.req, pdfCall.res)
+    expect(pdfCall.getStatus()).toBe(200)
+    expect(String(pdfCall.getHeaders().get('content-type'))).toContain('application/pdf')
+    expect(pdfCall.getBuffer().subarray(0, 5).toString('ascii')).toBe('%PDF-')
+
+    // 5. Stateless Admin Login & Leads endpoint
+    const loginCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/admin/login',
+      body: { email: 'yoga@legacyasphere.com', password: 'admin-strong-password' },
+    })
+    await handler(loginCall.req, loginCall.res)
+    expect(loginCall.getStatus()).toBe(200)
+    const adminToken: string = loginCall.getJson().data.token
+
+    const leadsCall = createMockReqRes({
+      method: 'GET',
+      url: '/api/v1/admin/leads',
+      headers: { authorization: `Bearer ${adminToken}` },
+    })
+    await handler(leadsCall.req, leadsCall.res)
+    expect(leadsCall.getStatus()).toBe(200)
+    expect(leadsCall.getJson().meta.storage_mode).toBe('stateless')
+    expect(leadsCall.getJson().data[0].whatsapp_e164).toBe('+6281234567890')
+  })
+
+  it('configures vercel.json so /api/* routes are never rewritten to /index.html and only api/v1.ts is a serverless entrypoint', () => {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8')
+    const cfg = JSON.parse(raw) as {
+      buildCommand: string
+      outputDirectory: string
+      functions: Record<string, { maxDuration: number }>
+      rewrites: Array<{ source: string; destination: string }>
+    }
+
+    expect(cfg.buildCommand).toBe('npm run build:spa')
+    expect(cfg.outputDirectory).toBe('dist-spa')
+    expect(cfg.functions['api/v1.ts']?.maxDuration).toBe(30)
+
+    const apiFiles = fs.readdirSync(path.resolve(process.cwd(), 'api'))
+    expect(apiFiles).toEqual(['v1.ts'])
+
+    const spaRewrite = cfg.rewrites.find((r) => r.destination === '/index.html')
+    expect(spaRewrite).toBeDefined()
+    const spaRegex = new RegExp(`^${spaRewrite!.source}$`)
+
+    expect(spaRegex.test('/api/v1/audits')).toBe(false)
+    expect(spaRegex.test('/api/v1/admin/leads')).toBe(false)
+    expect(spaRegex.test('/audit/01JTESTPUBLICID00000000001')).toBe(true)
+    expect(spaRegex.test('/admin/leads')).toBe(true)
+  })
+})

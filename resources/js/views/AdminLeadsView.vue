@@ -11,6 +11,7 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 const leads = ref<AdminLeadItem[]>([])
 const nextCursor = ref<string | null>(null)
+const storageMode = ref<'postgres' | 'stateless' | null>(null)
 
 const credentials = reactive({
   email: '',
@@ -24,6 +25,7 @@ async function loadLeads(cursor?: string | null) {
     const res = await fetchAdminLeads(cursor)
     leads.value = cursor ? [...leads.value, ...res.data] : res.data
     nextCursor.value = res.meta?.next_cursor ?? null
+    storageMode.value = res.meta?.storage_mode ?? null
     authenticated.value = true
   } catch (err) {
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
@@ -106,8 +108,16 @@ onMounted(() => {
 
     <!-- Leads Table -->
     <div v-else class="rounded-2xl border border-hairline bg-surface p-5 sm:p-7">
-      <div class="flex items-center justify-between border-b border-hairline pb-4">
-        <h1 class="font-display text-2xl text-ink sm:text-3xl">{{ t.adminTitle }}</h1>
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-4">
+        <div>
+          <h1 class="font-display text-2xl text-ink sm:text-3xl">{{ t.adminTitle }}</h1>
+          <p v-if="storageMode" class="mt-1 font-mono text-[11px] text-muted">
+            Storage:
+            <span :class="storageMode === 'postgres' ? 'text-emerald-800 font-semibold' : 'text-amber-800 font-semibold'">
+              {{ storageMode === 'postgres' ? 'PostgreSQL (Persistent)' : 'Stateless Mode (Connect DATABASE_URL for permanent DB persistence)' }}
+            </span>
+          </p>
+        </div>
         <button
           type="button"
           class="min-h-[40px] rounded-lg border border-hairline px-3.5 text-[13px] text-muted hover:text-ink cursor-pointer"
