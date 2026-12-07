@@ -122,6 +122,9 @@ export interface StoredLeadRecord {
 
 export interface AuditApiEnv {
   DATABASE_URL?: string
+  DATABASE_URL_UNPOOLED?: string
+  POSTGRES_URL?: string
+  POSTGRES_URL_NON_POOLING?: string
   AUDIT_SIGNING_SECRET?: string
   APP_KEY?: string
   PAGESPEED_API_KEY?: string
@@ -1241,11 +1244,33 @@ let pgPool: pg.Pool | null = null
 let pgPoolUrl: string | null = null
 let pgSchemaReady = false
 
+export function resolveDatabaseUrl(env: AuditApiEnv): string {
+  return (
+    env.DATABASE_URL ||
+    env.POSTGRES_URL ||
+    env.POSTGRES_URL_NON_POOLING ||
+    env.DATABASE_URL_UNPOOLED ||
+    ''
+  ).trim()
+}
+
+function normalizePgConnectionString(rawUrl: string, isLocal: boolean): string {
+  if (isLocal) return rawUrl
+  try {
+    const parsed = new URL(rawUrl)
+    parsed.searchParams.delete('sslmode')
+    parsed.searchParams.delete('channel_binding')
+    return parsed.toString()
+  } catch {
+    return rawUrl
+  }
+}
+
 function getPgPool(databaseUrl: string): pg.Pool {
   if (pgPool && pgPoolUrl === databaseUrl) return pgPool
   const isLocal = /localhost|127\.0\.0\.1/.test(databaseUrl)
   pgPool = new pg.Pool({
-    connectionString: databaseUrl,
+    connectionString: normalizePgConnectionString(databaseUrl, isLocal),
     max: 3,
     connectionTimeoutMillis: 5000,
     ssl: isLocal ? undefined : { rejectUnauthorized: false },
@@ -1705,7 +1730,7 @@ export function createAuditApiHandler(deps: HandlerDeps = {}) {
       req.socket?.remoteAddress ||
       '127.0.0.1'
 
-    const dbUrl = (env.DATABASE_URL || '').trim()
+    const dbUrl = resolveDatabaseUrl(env)
 
     // Helper: load audit from Postgres -> warm Map -> AES-256-GCM sealed header/cookie
     const loadAuditRecord = async (publicId: string): Promise<StoredAuditRecord | null> => {

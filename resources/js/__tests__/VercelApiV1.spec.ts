@@ -6,6 +6,7 @@ import {
   analyzeSeoAndGeo,
   createAuditApiHandler,
   isPublicIpAddress,
+  resolveDatabaseUrl,
   sealAuditState,
   ssrfSafeFetchText,
   type StoredAuditRecord,
@@ -297,5 +298,16 @@ describe('Vercel Serverless API v1 (100% Vercel Node Runtime)', () => {
     expect(spaRegex.test('/api/v1/admin/leads')).toBe(false)
     expect(spaRegex.test('/audit/01JTESTPUBLICID00000000001')).toBe(true)
     expect(spaRegex.test('/admin/leads')).toBe(true)
+
+    expect(resolveDatabaseUrl({ POSTGRES_URL: 'postgresql://neon.tech/neondb?sslmode=require' })).toBe(
+      'postgresql://neon.tech/neondb?sslmode=require',
+    )
+    expect(
+      resolveDatabaseUrl({
+        DATABASE_URL: 'postgresql://primary.db/audit',
+        POSTGRES_URL: 'postgresql://fallback.db/audit',
+      }),
+    ).toBe('postgresql://primary.db/audit')
+    expect(resolveDatabaseUrl({})).toBe('')
   })
 })
