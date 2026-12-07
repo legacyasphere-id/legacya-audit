@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: legacya-audit-api
+    runtime: docker
+    plan: starter
+    healthCheckPath: /up
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_DEBUG
+        value: "false"
+      - key: CONTAINER_ROLE
+        value: web
+      - key: QUEUE_CONNECTION
+        value: database
+  - type: worker
+    name: legacya-audit-worker
+    runtime: docker
+    plan: starter
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_DEBUG
+        value: "false"
+      - key: CONTAINER_ROLE
+        value: worker
+      - key: QUEUE_CONNECTION
+        value: database
