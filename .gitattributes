@@ -9,3 +9,6 @@
 /.github export-ignore
 CHANGELOG.md export-ignore
 .styleci.yml export-ignore
+
+package-lock.json linguist-generated=true
+composer.lock linguist-generated=true

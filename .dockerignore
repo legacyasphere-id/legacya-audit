@@ -1,0 +1,9 @@
+/vendor
+/node_modules
+/public/build
+/dist-spa
+/storage/*.key
+/database/*.sqlite
+/database/*.sqlite-journal
+.env
+.git
