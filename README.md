@@ -37,7 +37,7 @@ npm test
 
 - `DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` - Defaults to MySQL 8 in `.env.example` (`sqlite` supported locally).
 - `PAGESPEED_API_KEY` - Optional Google PageSpeed Insights v5 key (uses transparent HTML/response-timing heuristic fallback when unset).
-- `OPENROUTER_API_KEY` / `OPENAI_API_KEY`, `AUDIT_AI_MODEL`, `AUDIT_AI_MAX_TOKENS` - Optional LLM key capped at `<=600` tokens (uses deterministic bilingual gap synthesis when unset).
+- `OPENROUTER_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY`, `AUDIT_AI_BASE_URL`, `AUDIT_AI_MODEL`, `AUDIT_AI_MAX_TOKENS` - Optional LLM synthesis configuration (auto-routes `GEMINI_API_KEY` to Gemini's OpenAI-compatible `gemini-3.5-flash-lite` endpoint when OpenRouter/OpenAI keys are unset, or falls back to deterministic bilingual gap synthesis).
 - `LEGACYA_WHATSAPP_NUMBER`, `LEGACYA_CONTACT_EMAIL` - Pre-filled Legacya Sprint CTA destination.
 
 ## Production Deployment Architecture
@@ -52,7 +52,7 @@ npm test
      - `AUDIT_SIGNING_SECRET` (required for production: 32+ random characters for AES-256-GCM state encryption and HMAC cookies/tokens)
      - `DATABASE_URL` or `POSTGRES_URL` (optional/recommended: PostgreSQL connection string from Neon, Supabase, or Vercel Storage)
      - `AUDIT_ADMIN_EMAIL` & `AUDIT_ADMIN_PASSWORD` (for `/admin/leads` login)
-     - `PAGESPEED_API_KEY`, `OPENROUTER_API_KEY` (or `OPENAI_API_KEY`), `LEAD_WEBHOOK_URL` (optional integrations)
+     - `PAGESPEED_API_KEY`, `OPENROUTER_API_KEY` (or `OPENAI_API_KEY` / `GEMINI_API_KEY`), `LEAD_WEBHOOK_URL` (optional integrations)
      - `LEGACYA_WHATSAPP_NUMBER`, `LEGACYA_CONTACT_EMAIL` (pre-filled Legacya Sprint CTA targets)
 2. **Option 2 (Laravel 11 Container - Railway, Render, Fly.io, or VPS Docker)**:
    - Deploy via `Dockerfile`, `railway.json`, or `render.yaml` (`CONTAINER_ROLE=web|worker`) backed by MySQL 8 or SQLite.

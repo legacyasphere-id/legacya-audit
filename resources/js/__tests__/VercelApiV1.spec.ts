@@ -6,7 +6,9 @@ import {
   analyzeSeoAndGeo,
   createAuditApiHandler,
   isPublicIpAddress,
+  resolveAiProviderConfig,
   resolveDatabaseUrl,
+  synthesizeAiGaps,
   sealAuditState,
   ssrfSafeFetchText,
   type StoredAuditRecord,
@@ -309,5 +311,129 @@ describe('Vercel Serverless API v1 (100% Vercel Node Runtime)', () => {
       }),
     ).toBe('postgresql://primary.db/audit')
     expect(resolveDatabaseUrl({})).toBe('')
+  })
+
+  it('falls back to GEMINI_API_KEY on Gemini OpenAI-compatible endpoint with gemini-3.5-flash-lite, honors overrides, and retries 503 with gemini-flash-lite-latest', async () => {
+    expect(resolveAiProviderConfig({ GEMINI_API_KEY: 'gem-test-key' })).toEqual({
+      provider: 'gemini',
+      apiKey: 'gem-test-key',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-3.5-flash-lite',
+      fallbackModel: 'gemini-flash-lite-latest',
+      maxTokens: 1200,
+    })
+
+    // Precedence: OPENROUTER_API_KEY and OPENAI_API_KEY take priority over GEMINI_API_KEY
+    expect(
+      resolveAiProviderConfig({
+        OPENROUTER_API_KEY: 'or-key',
+        GEMINI_API_KEY: 'gem-test-key',
+      }),
+    ).toMatchObject({
+      provider: 'openrouter',
+      apiKey: 'or-key',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+    })
+
+    // Explicit AUDIT_AI_BASE_URL and AUDIT_AI_MODEL overrides are honored
+    expect(
+      resolveAiProviderConfig({
+        GEMINI_API_KEY: 'gem-test-key',
+        AUDIT_AI_BASE_URL: 'https://custom-proxy.example.com/v1/',
+        AUDIT_AI_MODEL: 'gemini-flash-lite-latest',
+        AUDIT_AI_MAX_TOKENS: '900',
+      }),
+    ).toEqual({
+      provider: 'gemini',
+      apiKey: 'gem-test-key',
+      baseUrl: 'https://custom-proxy.example.com/v1',
+      model: 'gemini-flash-lite-latest',
+      fallbackModel: null,
+      maxTokens: 900,
+    })
+
+    const attemptedModels: string[] = []
+    const requestedUrls: string[] = []
+    const mockGeminiFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      requestedUrls.push(url)
+      if (url.includes('generativelanguage.googleapis.com/v1beta/openai/chat/completions')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { model: string }
+        attemptedModels.push(body.model)
+        if (body.model === 'gemini-3.5-flash-lite') {
+          return new Response(JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE' } }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    executive_summary: 'Situs memiliki kecepatan mobile baik namun belum menyediakan /llms.txt dan JSON-LD.',
+                    priority_gaps: [
+                      {
+                        title: 'Publikasikan /llms.txt',
+                        impact: 'Mesin pencari AI kesulitan memahami profil dan layanan bisnis secara akurat.',
+                        sprint_fix: 'Tambahkan file /llms.txt terstruktur di root domain.',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/robots.txt') || url.endsWith('/llms.txt')) {
+        return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain' } })
+      }
+      return new Response(
+        '<!doctype html><html lang="id"><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Studio Arsitek Nusantara</title></head><body><h1>Studio Arsitek</h1><a href="https://wa.me/62811223344">WA</a></body></html>',
+        { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+      )
+    }) as typeof fetch
+
+    const directResult = await synthesizeAiGaps(
+      'Studio Arsitek Nusantara',
+      'b2b',
+      'arsiteknusantara.co.id',
+      { overall: 64, mobile_perf: 80, seo: 60, geo_ai: 45, conversion: 70 },
+      [],
+      'id',
+      { GEMINI_API_KEY: 'gem-test-key' },
+      mockGeminiFetch,
+    )
+    expect(directResult.source).toBe('ai_synthesized')
+    expect(attemptedModels).toEqual(['gemini-3.5-flash-lite', 'gemini-flash-lite-latest'])
+
+    const handler = createAuditApiHandler({
+      env: {
+        AUDIT_SIGNING_SECRET: 'test-signing-secret-32-chars-minimum!!',
+        GEMINI_API_KEY: 'gem-test-key',
+      },
+      fetchImpl: mockGeminiFetch,
+      dnsResolver: async () => ['93.184.216.34'],
+    })
+
+    const auditCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/audits',
+      body: {
+        brand_name: 'Studio Arsitek Nusantara',
+        category: 'b2b',
+        website_url: 'arsiteknusantara.co.id',
+        locale: 'id',
+      },
+    })
+    await handler(auditCall.req, auditCall.res)
+    expect(auditCall.getStatus()).toBe(202)
+    expect(auditCall.getJson().data.teaser.ai_source).toBe('ai_synthesized')
+    expect(requestedUrls).toContain('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions')
   })
 })
