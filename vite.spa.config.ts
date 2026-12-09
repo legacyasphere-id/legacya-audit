@@ -7,10 +7,12 @@ export default defineConfig({
   plugins: [
     vue(),
     {
-      name: 'copy-cloudflare-redirects',
+      name: 'copy-static-root-assets',
       closeBundle() {
-        if (existsSync('public/_redirects')) {
-          copyFileSync('public/_redirects', 'dist-spa/_redirects')
+        for (const file of ['_redirects', 'llms.txt', 'robots.txt', 'favicon.ico']) {
+          if (existsSync(`public/${file}`)) {
+            copyFileSync(`public/${file}`, `dist-spa/${file}`)
+          }
         }
       },
     },

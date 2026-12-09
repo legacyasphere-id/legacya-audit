@@ -14,7 +14,7 @@
       "destination": "/api/v1?__path=$1"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|llms\\.txt$|robots\\.txt$|favicon\\.ico$).*)",
       "destination": "/index.html"
     }
   ]
