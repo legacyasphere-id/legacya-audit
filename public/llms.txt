@@ -1,0 +1,27 @@
+# Legacya Sphere - 8-Agent Lean Context (/llms.txt)
+> Layer 1 SSoT (<=1,500 tokens with ecosystem-state.json). Read only this, ecosystem-state.json, and playbooks/playbook-[agent].md. Ban full-repo rescans, code dumps, and idle polling. Handoffs <=250 tokens.
+
+## 1. Lines & Scope
+- Active: `legacya-audit` (https://legacya-audit.vercel.app SEO/GEO/mobile audit), `legacya-ledger` (PSAK IDR accounting), `@legacya.id` (2 organic IG closings), `@cya.id00` (retail/digital IG), `TikTok Affiliate` (Days 1-5 3s-hooks), `KamarPikiran YouTube` (5 live, Ep 09-12+ Day 6), `Adobe Stock` (Days 6-7 non-PLR), `Flippa` (3-6m exit ops via `aurum`).
+- Paused: Paid Meta Ads, coding outside Days 2 & 4 batches, Days 1-5 Stock batches, `GrahaMirai`, `roblox map`.
+
+## 2. Value Ladder & Licenses
+- Tier 0 (Hook): Free audit on `legacya-audit.vercel.app`.
+- Tier 1 (Entry): Single Ebook/Ecourse/Template (`Personal`/`Commercial`, promo + guarantee).
+- Tier 2 (Core): Bundle + bonus + scarcity (`Commercial`/`RR`/capped `PLR`).
+- Tier 3 (B2B): Monthly SEO/Audit SaaS retainer & `Whitelabel`.
+- Stock: Original `Adobe Stock` royalty-free assets (strictly non-PLR; zero PLR overlap).
+
+## 3. Funnel & Vault
+- COPE & CS: `legacya-audit` before/after proof -> IG Reels/Carousels, TikTok hooks, WA slides -> `<3m` FAQ + Day 1 (Proof) / Day 3 (Bonus) / Day 5 (Scarcity) + Up/Down/Cross-Sell.
+- Vault-Only: `AUDIT_ADMIN_EMAIL`, `AUDIT_ADMIN_PASSWORD`, `AUDIT_SIGNING_SECRET`, DB URLs, API tokens stay in OpenBot Vault / Vercel env only.
+
+## 4. Roster & 7-Day Shield
+- `cipher` (Light): Right Hand, WA/IG CS (`T-01`), Vault ops.
+- `silicon` (Carbon Days 2 & 4): Web infra (`T-02`), `legacya-audit`, `legacya-ledger`, `/llms.txt`, license hook.
+- `cobalt` (Med/Light): `@legacya.id` & `@cya.id00` COPE Kit (`T-03`).
+- `neon` (Visual): Days 1-5 TikTok 3s-hooks (`T-04`) & Reels; Days 6-7 Stock.
+- `kf` (Light/Med): Day 6 `KamarPikiran` batch specs.
+- `xenon` (Light): Stock CSV audit & Day 7 Pillar-6 ROI.
+- `atlas` (Lightest): 1-step daily FB/WA/TG posts & V-I-C-F outreach.
+- `aurum` (PDF "Flippa Agent", Light): Day 7/monthly Flippa due diligence & clean-IP SOP.

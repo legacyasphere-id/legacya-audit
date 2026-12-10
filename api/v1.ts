@@ -120,6 +120,36 @@ export interface StoredLeadRecord {
   unlocked_at: string
 }
 
+export type LicenseTier = 'T1' | 'T2' | 'T3'
+export type LicenseRights =
+  | 'personal'
+  | 'commercial'
+  | 'rr'
+  | 'capped_plr'
+  | 'b2b_retainer'
+  | 'whitelabel'
+
+export interface LicenseTokenClaims {
+  license_id: string
+  order_id: string
+  tier: LicenseTier
+  license_rights: LicenseRights
+  product_code: string
+  buyer_email: string | null
+  whatsapp_e164: string | null
+  audit_public_id: string | null
+  iat: number
+  exp: number | null
+}
+
+export interface StoredLicenseRecord extends LicenseTokenClaims {
+  buyer_name: string | null
+  payment_provider: string
+  amount_idr: number | null
+  status: 'active' | 'revoked'
+  issued_at: string
+}
+
 export interface AuditApiEnv {
   DATABASE_URL?: string
   DATABASE_URL_UNPOOLED?: string
@@ -137,6 +167,8 @@ export interface AuditApiEnv {
   AUDIT_ADMIN_EMAIL?: string
   AUDIT_ADMIN_PASSWORD?: string
   LEAD_WEBHOOK_URL?: string
+  LICENSE_WEBHOOK_SECRET?: string
+  LICENSE_DELIVERY_WEBHOOK_URL?: string
   LEGACYA_WHATSAPP_NUMBER?: string
   LEGACYA_CONTACT_EMAIL?: string
   LEGACYA_PORTFOLIO_URL?: string
@@ -1284,6 +1316,127 @@ export function verifyAdminToken(token: string | null | undefined, secret: strin
   }
 }
 
+export const ALLOWED_LICENSE_RIGHTS: Record<LicenseTier, readonly LicenseRights[]> = {
+  T1: ['personal', 'commercial'],
+  T2: ['commercial', 'rr', 'capped_plr'],
+  T3: ['b2b_retainer', 'whitelabel'],
+}
+
+export const DEFAULT_LICENSE_RIGHTS: Record<LicenseTier, LicenseRights> = {
+  T1: 'personal',
+  T2: 'commercial',
+  T3: 'b2b_retainer',
+}
+
+function timingSafeHexEqual(expectedHex: string, actualHex: string): boolean {
+  const cleanActual = actualHex.trim().toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(cleanActual)) return false
+  const a = Buffer.from(expectedHex.toLowerCase(), 'hex')
+  const b = Buffer.from(cleanActual, 'hex')
+  return a.length === b.length && crypto.timingSafeEqual(a, b)
+}
+
+export function signLicenseWebhookPayload(
+  rawBody: string,
+  webhookSecret: string,
+  timestampSec?: number,
+): string {
+  const cleanSecret = webhookSecret.trim()
+  if (typeof timestampSec === 'number' && Number.isFinite(timestampSec)) {
+    const ts = Math.floor(timestampSec)
+    const digest = crypto.createHmac('sha256', cleanSecret).update(`${ts}.${rawBody}`).digest('hex')
+    return `t=${ts},v1=${digest}`
+  }
+  const digest = crypto.createHmac('sha256', cleanSecret).update(rawBody).digest('hex')
+  return `sha256=${digest}`
+}
+
+export function verifyLicenseWebhookSignature(
+  rawBody: string,
+  signatureHeader: string | null | undefined,
+  webhookSecret: string,
+  timestampHeader?: string | null,
+  toleranceSeconds = 300,
+): boolean {
+  const cleanSecret = (webhookSecret || '').trim()
+  const rawSig = (signatureHeader || '').trim()
+  if (!cleanSecret || !rawSig) return false
+
+  // Format 1: t=<unix>,v1=<hex>
+  if (rawSig.includes('t=') && rawSig.includes('v1=')) {
+    const parts = Object.fromEntries(
+      rawSig
+        .split(',')
+        .map((s) => s.trim().split('=', 2))
+        .filter((kv) => kv.length === 2),
+    ) as Record<string, string>
+    const ts = Number(parts.t)
+    const v1 = parts.v1 || ''
+    if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > toleranceSeconds) {
+      return false
+    }
+    const expected = crypto.createHmac('sha256', cleanSecret).update(`${Math.floor(ts)}.${rawBody}`).digest('hex')
+    return timingSafeHexEqual(expected, v1)
+  }
+
+  const candidateHex = rawSig.startsWith('sha256=') ? rawSig.slice(7) : rawSig
+
+  // Format 2: separate X-Legacya-Timestamp header + sha256=<hex>
+  if (timestampHeader && timestampHeader.trim()) {
+    const ts = Number(timestampHeader.trim())
+    if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > toleranceSeconds) {
+      return false
+    }
+    const expected = crypto.createHmac('sha256', cleanSecret).update(`${Math.floor(ts)}.${rawBody}`).digest('hex')
+    return timingSafeHexEqual(expected, candidateHex)
+  }
+
+  // Format 3: direct HMAC-SHA256 over rawBody
+  const expected = crypto.createHmac('sha256', cleanSecret).update(rawBody).digest('hex')
+  return timingSafeHexEqual(expected, candidateHex)
+}
+
+export function signLicenseToken(claims: LicenseTokenClaims, secret: string): string {
+  const { macKey } = deriveKeys(secret)
+  const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url')
+  const sig = crypto.createHmac('sha256', macKey).update(`lic1.${payload}`).digest('base64url')
+  return `lic1.${payload}.${sig}`
+}
+
+export function verifyLicenseToken(
+  token: string | null | undefined,
+  secret: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): LicenseTokenClaims | null {
+  if (!token || typeof token !== 'string') return null
+  const parts = token.trim().split('.')
+  if (parts.length !== 3 || parts[0] !== 'lic1') return null
+  const { macKey } = deriveKeys(secret)
+  const expected = crypto.createHmac('sha256', macKey).update(`lic1.${parts[1]}`).digest()
+  const actual = Buffer.from(parts[2], 'base64url')
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+    return null
+  }
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as LicenseTokenClaims
+    if (
+      !claims ||
+      typeof claims.license_id !== 'string' ||
+      typeof claims.order_id !== 'string' ||
+      !(claims.tier in ALLOWED_LICENSE_RIGHTS) ||
+      !ALLOWED_LICENSE_RIGHTS[claims.tier].includes(claims.license_rights)
+    ) {
+      return null
+    }
+    if (typeof claims.exp === 'number' && claims.exp < nowSec) {
+      return null
+    }
+    return claims
+  } catch {
+    return null
+  }
+}
+
 export function normalizeWhatsAppE164(raw: string | null | undefined): string | null {
   if (!raw || !raw.trim()) return null
   let digits = raw.trim().replace(/[^0-9+]/g, '')
@@ -1306,6 +1459,7 @@ export function normalizeWhatsAppE164(raw: string | null | undefined): string | 
 const warmAuditsById = new Map<string, StoredAuditRecord>()
 const warmHostCache = new Map<string, { record: StoredAuditRecord; expiresAt: number }>()
 const warmLeads: StoredLeadRecord[] = []
+const warmLicensesByOrder = new Map<string, StoredLicenseRecord>()
 const rateBuckets = new Map<string, { count: number; resetAt: number }>()
 
 let pgPool: pg.Pool | null = null
@@ -1407,6 +1561,28 @@ async function ensurePgSchema(pool: pg.Pool): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_pg_audit_leads_cursor
       ON audit_leads (created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS license_entitlements (
+      id BIGSERIAL PRIMARY KEY,
+      license_id CHAR(26) NOT NULL UNIQUE,
+      order_id VARCHAR(120) NOT NULL UNIQUE,
+      tier VARCHAR(8) NOT NULL,
+      license_rights VARCHAR(32) NOT NULL,
+      product_code VARCHAR(120) NOT NULL,
+      buyer_name VARCHAR(120),
+      buyer_email VARCHAR(190),
+      whatsapp_e164 VARCHAR(24),
+      payment_provider VARCHAR(48) NOT NULL DEFAULT 'webhook',
+      amount_idr BIGINT,
+      audit_public_id CHAR(26),
+      status VARCHAR(16) NOT NULL DEFAULT 'active',
+      issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ,
+      revoked_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_pg_license_tier_status_created
+      ON license_entitlements (tier, status, created_at DESC);
   `)
   pgSchemaReady = true
 }
@@ -1680,6 +1856,47 @@ function buildSetCookie(name: string, value: string, maxAgeSeconds: number, secu
   return parts.join('; ')
 }
 
+async function readRawAndJsonBody(
+  req: IncomingMessage & { body?: unknown },
+): Promise<{ rawBody: string; body: Record<string, unknown> }> {
+  if (typeof req.body === 'string') {
+    const trimmed = req.body.trim()
+    return {
+      rawBody: req.body,
+      body: trimmed ? (JSON.parse(trimmed) as Record<string, unknown>) : {},
+    }
+  }
+  if (Buffer.isBuffer(req.body)) {
+    const rawStr = req.body.toString('utf8')
+    const trimmed = rawStr.trim()
+    return {
+      rawBody: rawStr,
+      body: trimmed ? (JSON.parse(trimmed) as Record<string, unknown>) : {},
+    }
+  }
+  if (req.body && typeof req.body === 'object') {
+    const serialized = JSON.stringify(req.body)
+    return {
+      rawBody: serialized,
+      body: req.body as Record<string, unknown>,
+    }
+  }
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string)
+    total += buf.length
+    if (total > 65_536) throw new Error('Payload too large')
+    chunks.push(buf)
+  }
+  const rawStr = Buffer.concat(chunks).toString('utf8')
+  const trimmed = rawStr.trim()
+  return {
+    rawBody: rawStr,
+    body: trimmed ? (JSON.parse(trimmed) as Record<string, unknown>) : {},
+  }
+}
+
 async function readJsonBody(req: IncomingMessage & { body?: unknown }): Promise<Record<string, unknown>> {
   if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     return req.body as Record<string, unknown>
@@ -1781,7 +1998,7 @@ export function createAuditApiHandler(deps: HandlerDeps = {}) {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Accept, Authorization, Content-Type, Origin, X-Unlock-Token, X-Audit-Seal',
+      'Accept, Authorization, Content-Type, Origin, X-Unlock-Token, X-Audit-Seal, X-Legacya-Signature, X-Legacya-Timestamp, X-License-Token',
     )
     res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-Audit-Seal')
 
@@ -2546,6 +2763,403 @@ export function createAuditApiHandler(deps: HandlerDeps = {}) {
           meta: {
             storage_mode: 'stateless',
             next_cursor: null,
+          },
+        })
+        return
+      }
+
+      // ----------------------------------------------------------------------
+      // POST /api/v1/webhooks/license (Signed T1-T3 License Issuance & Revocation)
+      // ----------------------------------------------------------------------
+      if (method === 'POST' && subPath === '/webhooks/license') {
+        if (!checkRateLimit(`lic-wh:${clientIp}`, 60, 60_000)) {
+          sendJson(res, 429, { message: 'Too many webhook requests.' })
+          return
+        }
+
+        const webhookSecret = (env.LICENSE_WEBHOOK_SECRET || '').trim()
+        if (!webhookSecret) {
+          sendJson(res, 503, {
+            code: 'license_webhook_unconfigured',
+            missing_env: ['LICENSE_WEBHOOK_SECRET'],
+            message:
+              'License webhook is not configured yet. Set LICENSE_WEBHOOK_SECRET in Vercel environment variables.',
+          })
+          return
+        }
+
+        let rawBody = ''
+        let body: Record<string, unknown> = {}
+        try {
+          const parsedBody = await readRawAndJsonBody(req)
+          rawBody = parsedBody.rawBody
+          body = parsedBody.body
+        } catch {
+          sendJson(res, 400, { code: 'invalid_json', message: 'Malformed JSON webhook body.' })
+          return
+        }
+
+        const sigHeader = (req.headers['x-legacya-signature'] as string) || ''
+        const tsHeader = (req.headers['x-legacya-timestamp'] as string) || null
+        if (!verifyLicenseWebhookSignature(rawBody, sigHeader, webhookSecret, tsHeader)) {
+          sendJson(res, 401, {
+            code: 'invalid_webhook_signature',
+            message: 'Invalid or expired X-Legacya-Signature.',
+          })
+          return
+        }
+
+        const orderId = String(body.order_id || '').trim()
+        if (!orderId || orderId.length > 120) {
+          sendJson(res, 422, {
+            code: 'invalid_order_id',
+            message: 'order_id is required (max 120 chars).',
+          })
+          return
+        }
+
+        const eventType = String(body.event || 'order.paid').trim().toLowerCase()
+
+        if (eventType === 'license.revoked' || eventType === 'order.refunded') {
+          let found = false
+          if (dbUrl) {
+            const pool = getPgPool(dbUrl)
+            await ensurePgSchema(pool)
+            const upd = await pool.query(
+              `UPDATE license_entitlements
+               SET status = 'revoked', revoked_at = NOW(), updated_at = NOW()
+               WHERE order_id = $1
+               RETURNING license_id`,
+              [orderId],
+            )
+            found = Boolean(upd.rowCount)
+          }
+          const warmExisting = warmLicensesByOrder.get(orderId)
+          if (warmExisting) {
+            warmExisting.status = 'revoked'
+            found = true
+          }
+          if (!found) {
+            sendJson(res, 404, { code: 'license_not_found', message: 'Order entitlement not found.' })
+            return
+          }
+          sendJson(res, 200, {
+            data: { order_id: orderId, status: 'revoked' },
+            meta: { storage_mode: dbUrl ? 'postgres' : 'stateless' },
+          })
+          return
+        }
+
+        const rawTier = String(body.tier || '').trim().toUpperCase()
+        if (rawTier !== 'T1' && rawTier !== 'T2' && rawTier !== 'T3') {
+          sendJson(res, 422, {
+            code: 'invalid_license_tier',
+            message: 'tier must be T1, T2, or T3. Tier 0 and non-PLR Stock are excluded from license webhooks.',
+          })
+          return
+        }
+        const tier = rawTier as LicenseTier
+        const allowedRights = ALLOWED_LICENSE_RIGHTS[tier]
+        const rawRights = String(body.license_rights || DEFAULT_LICENSE_RIGHTS[tier])
+          .trim()
+          .toLowerCase() as LicenseRights
+        if (!allowedRights.includes(rawRights)) {
+          sendJson(res, 422, {
+            code: 'invalid_license_rights',
+            message: `Invalid license_rights '${rawRights}' for ${tier}. Allowed: ${allowedRights.join(', ')}.`,
+          })
+          return
+        }
+
+        const buyerEmailRaw = String(body.buyer_email || body.email || '').trim().toLowerCase()
+        const buyerEmail = buyerEmailRaw || null
+        if (buyerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail)) {
+          sendJson(res, 422, { code: 'invalid_buyer_email', message: 'Invalid buyer_email format.' })
+          return
+        }
+
+        let whatsappE164: string | null = null
+        const rawWhatsapp = String(body.whatsapp || body.whatsapp_e164 || '').trim()
+        if (rawWhatsapp) {
+          try {
+            whatsappE164 = normalizeWhatsAppE164(rawWhatsapp)
+          } catch {
+            sendJson(res, 422, { code: 'invalid_whatsapp', message: 'Invalid WhatsApp phone number.' })
+            return
+          }
+        }
+
+        if (!buyerEmail && !whatsappE164) {
+          sendJson(res, 422, {
+            code: 'missing_buyer_contact',
+            message: 'Provide at least buyer_email or whatsapp.',
+          })
+          return
+        }
+
+        const rawAuditId = String(body.audit_public_id || '').trim().toUpperCase()
+        const auditPublicId = /^[0-9A-HJKMNP-TV-Z]{26}$/.test(rawAuditId) ? rawAuditId : null
+        const productCode =
+          String(body.product_code || `legacya-${tier.toLowerCase()}-${rawRights}`)
+            .trim()
+            .slice(0, 120)
+        const buyerName = body.buyer_name ? String(body.buyer_name).trim().slice(0, 120) : null
+        const paymentProvider = String(body.payment_provider || 'webhook').trim().slice(0, 48)
+        const amountIdr =
+          body.amount_idr !== undefined && body.amount_idr !== null && Number.isFinite(Number(body.amount_idr))
+            ? Math.max(0, Math.round(Number(body.amount_idr)))
+            : null
+
+        const defaultExpDays = tier === 'T3' ? 30 : null
+        const expDaysRaw = body.expires_in_days !== undefined ? Number(body.expires_in_days) : defaultExpDays
+        const nowSec = Math.floor(Date.now() / 1000)
+        const expSec =
+          expDaysRaw !== null && Number.isFinite(expDaysRaw) && expDaysRaw > 0
+            ? nowSec + Math.round(expDaysRaw * 86_400)
+            : null
+
+        // Check idempotency by order_id first
+        let existingRecord: StoredLicenseRecord | null = null
+        if (dbUrl) {
+          const pool = getPgPool(dbUrl)
+          await ensurePgSchema(pool)
+          const existingQ = await pool.query(
+            'SELECT * FROM license_entitlements WHERE order_id = $1 LIMIT 1',
+            [orderId],
+          )
+          if (existingQ.rowCount && existingQ.rows[0]) {
+            const r = existingQ.rows[0]
+            existingRecord = {
+              license_id: String(r.license_id).trim(),
+              order_id: r.order_id,
+              tier: r.tier as LicenseTier,
+              license_rights: r.license_rights as LicenseRights,
+              product_code: r.product_code,
+              buyer_name: r.buyer_name,
+              buyer_email: r.buyer_email,
+              whatsapp_e164: r.whatsapp_e164,
+              payment_provider: r.payment_provider,
+              amount_idr: r.amount_idr !== null ? Number(r.amount_idr) : null,
+              audit_public_id: r.audit_public_id ? String(r.audit_public_id).trim() : null,
+              status: r.status,
+              iat: Math.floor(new Date(r.issued_at).getTime() / 1000),
+              exp: r.expires_at ? Math.floor(new Date(r.expires_at).getTime() / 1000) : null,
+              issued_at: new Date(r.issued_at).toISOString(),
+            }
+          }
+        } else {
+          existingRecord = warmLicensesByOrder.get(orderId) ?? null
+        }
+
+        if (existingRecord && existingRecord.status === 'active') {
+          const token = signLicenseToken(
+            {
+              license_id: existingRecord.license_id,
+              order_id: existingRecord.order_id,
+              tier: existingRecord.tier,
+              license_rights: existingRecord.license_rights,
+              product_code: existingRecord.product_code,
+              buyer_email: existingRecord.buyer_email,
+              whatsapp_e164: existingRecord.whatsapp_e164,
+              audit_public_id: existingRecord.audit_public_id,
+              iat: existingRecord.iat,
+              exp: existingRecord.exp,
+            },
+            secret,
+          )
+          sendJson(res, 200, {
+            data: {
+              license_id: existingRecord.license_id,
+              order_id: existingRecord.order_id,
+              tier: existingRecord.tier,
+              license_rights: existingRecord.license_rights,
+              product_code: existingRecord.product_code,
+              buyer_email: existingRecord.buyer_email,
+              whatsapp_e164: existingRecord.whatsapp_e164,
+              audit_public_id: existingRecord.audit_public_id,
+              status: existingRecord.status,
+              issued_at: existingRecord.issued_at,
+              expires_at: existingRecord.exp ? new Date(existingRecord.exp * 1000).toISOString() : null,
+              license_token: token,
+            },
+            meta: {
+              storage_mode: dbUrl ? 'postgres' : 'stateless',
+              idempotent_replay: true,
+            },
+          })
+          return
+        }
+
+        const licenseId = generateUlid()
+        const issuedAtIso = new Date(nowSec * 1000).toISOString()
+        const expiresAtIso = expSec ? new Date(expSec * 1000).toISOString() : null
+        const claims: LicenseTokenClaims = {
+          license_id: licenseId,
+          order_id: orderId,
+          tier,
+          license_rights: rawRights,
+          product_code: productCode,
+          buyer_email: buyerEmail,
+          whatsapp_e164: whatsappE164,
+          audit_public_id: auditPublicId,
+          iat: nowSec,
+          exp: expSec,
+        }
+        const record: StoredLicenseRecord = {
+          ...claims,
+          buyer_name: buyerName,
+          payment_provider: paymentProvider,
+          amount_idr: amountIdr,
+          status: 'active',
+          issued_at: issuedAtIso,
+        }
+
+        if (dbUrl) {
+          const pool = getPgPool(dbUrl)
+          await ensurePgSchema(pool)
+          await pool.query(
+            `INSERT INTO license_entitlements (
+               license_id, order_id, tier, license_rights, product_code,
+               buyer_name, buyer_email, whatsapp_e164, payment_provider,
+               amount_idr, audit_public_id, status, issued_at, expires_at, revoked_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'active',$12,$13,NULL,NOW())
+             ON CONFLICT (order_id) DO UPDATE SET
+               license_id = EXCLUDED.license_id,
+               tier = EXCLUDED.tier,
+               license_rights = EXCLUDED.license_rights,
+               product_code = EXCLUDED.product_code,
+               buyer_name = EXCLUDED.buyer_name,
+               buyer_email = EXCLUDED.buyer_email,
+               whatsapp_e164 = EXCLUDED.whatsapp_e164,
+               payment_provider = EXCLUDED.payment_provider,
+               amount_idr = EXCLUDED.amount_idr,
+               audit_public_id = EXCLUDED.audit_public_id,
+               status = 'active',
+               issued_at = EXCLUDED.issued_at,
+               expires_at = EXCLUDED.expires_at,
+               revoked_at = NULL,
+               updated_at = NOW()`,
+            [
+              licenseId,
+              orderId,
+              tier,
+              rawRights,
+              productCode,
+              buyerName,
+              buyerEmail,
+              whatsappE164,
+              paymentProvider,
+              amountIdr,
+              auditPublicId,
+              issuedAtIso,
+              expiresAtIso,
+            ],
+          )
+        } else {
+          if (warmLicensesByOrder.size >= 500) {
+            const oldestKey = warmLicensesByOrder.keys().next().value
+            if (oldestKey) warmLicensesByOrder.delete(oldestKey)
+          }
+          warmLicensesByOrder.set(orderId, record)
+        }
+
+        const licenseToken = signLicenseToken(claims, secret)
+        const deliveryUrl = (env.LICENSE_DELIVERY_WEBHOOK_URL || '').trim()
+        if (deliveryUrl) {
+          await fetchFn(deliveryUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              event: 'license.issued',
+              license_id: licenseId,
+              order_id: orderId,
+              tier,
+              license_rights: rawRights,
+              product_code: productCode,
+              buyer_name: buyerName,
+              buyer_email: buyerEmail,
+              whatsapp_e164: whatsappE164,
+              audit_public_id: auditPublicId,
+              issued_at: issuedAtIso,
+              expires_at: expiresAtIso,
+              license_token: licenseToken,
+            }),
+          }).catch(() => null)
+        }
+
+        sendJson(res, 201, {
+          data: {
+            license_id: licenseId,
+            order_id: orderId,
+            tier,
+            license_rights: rawRights,
+            product_code: productCode,
+            buyer_email: buyerEmail,
+            whatsapp_e164: whatsappE164,
+            audit_public_id: auditPublicId,
+            status: 'active',
+            issued_at: issuedAtIso,
+            expires_at: expiresAtIso,
+            license_token: licenseToken,
+          },
+          meta: {
+            storage_mode: dbUrl ? 'postgres' : 'stateless',
+            idempotent_replay: false,
+          },
+        })
+        return
+      }
+
+      // ----------------------------------------------------------------------
+      // GET /api/v1/licenses/verify (Stateless + Revocation-Aware Token Check)
+      // ----------------------------------------------------------------------
+      if (method === 'GET' && subPath === '/licenses/verify') {
+        const urlObj = new URL(req.url || '/api/v1/licenses/verify', 'http://localhost')
+        const authHeader = req.headers.authorization || ''
+        const bearerTok = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+        const candidateToken =
+          (urlObj.searchParams.get('token') || '').trim() ||
+          ((req.headers['x-license-token'] as string) || '').trim() ||
+          bearerTok
+
+        const claims = verifyLicenseToken(candidateToken, secret)
+        if (!claims) {
+          sendJson(res, 401, { valid: false, message: 'Invalid or expired license token.' })
+          return
+        }
+
+        if (dbUrl) {
+          const pool = getPgPool(dbUrl)
+          await ensurePgSchema(pool)
+          const q = await pool.query(
+            'SELECT status FROM license_entitlements WHERE order_id = $1 LIMIT 1',
+            [claims.order_id],
+          )
+          if (q.rowCount && q.rows[0]?.status === 'revoked') {
+            sendJson(res, 403, {
+              valid: false,
+              status: 'revoked',
+              message: 'License entitlement has been revoked.',
+            })
+            return
+          }
+        } else {
+          const warmRec = warmLicensesByOrder.get(claims.order_id)
+          if (warmRec?.status === 'revoked') {
+            sendJson(res, 403, {
+              valid: false,
+              status: 'revoked',
+              message: 'License entitlement has been revoked.',
+            })
+            return
+          }
+        }
+
+        sendJson(res, 200, {
+          valid: true,
+          data: {
+            ...claims,
+            expires_at: claims.exp ? new Date(claims.exp * 1000).toISOString() : null,
           },
         })
         return

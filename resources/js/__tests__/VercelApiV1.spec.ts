@@ -12,8 +12,12 @@ import {
   sealAuditState,
   ssrfSafeFetchText,
   type StoredAuditRecord,
+  signLicenseToken,
+  signLicenseWebhookPayload,
   unsealAuditState,
   validateAndResolveUrl,
+  verifyLicenseToken,
+  verifyLicenseWebhookSignature,
 } from '../../../api/v1'
 
 function createMockReqRes(options: {
@@ -435,5 +439,217 @@ describe('Vercel Serverless API v1 (100% Vercel Node Runtime)', () => {
     expect(auditCall.getStatus()).toBe(202)
     expect(auditCall.getJson().data.teaser.ai_source).toBe('ai_synthesized')
     expect(requestedUrls).toContain('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions')
+  })
+
+  it('publishes static public/llms.txt matching Shared/llms.txt, scores 15/15 on geo_llms_txt, and excludes /llms.txt from SPA rewrite', () => {
+    const llmsPath = path.resolve(process.cwd(), 'public/llms.txt')
+    const sharedLlmsPath = 'C:\\Users\\user\\OpenBot\\Shared\\llms.txt'
+    expect(fs.existsSync(llmsPath)).toBe(true)
+    const llmsBody = fs.readFileSync(llmsPath, 'utf8')
+    if (fs.existsSync(sharedLlmsPath)) {
+      expect(llmsBody.replace(/\r\n/g, '\n')).toBe(fs.readFileSync(sharedLlmsPath, 'utf8').replace(/\r\n/g, '\n'))
+    }
+    expect(llmsBody).toContain('Legacya Sphere - 8-Agent Lean Context (/llms.txt)')
+    expect(llmsBody).toContain('Value Ladder & Licenses')
+
+    const auditRes = analyzeSeoAndGeo(
+      {
+        finalUrl: 'https://legacya-audit.vercel.app/',
+        status: 200,
+        body: '<!doctype html><html lang="id"><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Legacya Audit</title><meta name="description" content="Audit SEO, GEO AI, dan konversi WhatsApp dalam 30 detik."></head><body><h1>Legacya AI & Web Audit</h1></body></html>',
+        durationMs: 120,
+      },
+      { status: 200, body: 'User-agent: *\nAllow: /\n' },
+      { status: 200, body: llmsBody },
+      { available: false, source: 'heuristic_fallback', mobile_score: null, desktop_score: null, lcp_ms: null, cls: null },
+      'id',
+    )
+    const llmsCheck = auditRes.checks.find((c) => c.check_key === 'geo_llms_txt')
+    expect(llmsCheck?.severity).toBe('pass')
+    expect(llmsCheck?.earned_points).toBe(15)
+
+    const cfg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8')) as {
+      rewrites: Array<{ source: string; destination: string }>
+    }
+    const spaRewrite = cfg.rewrites.find((r) => r.destination === '/index.html')
+    const spaRegex = new RegExp(`^${spaRewrite!.source}$`)
+    expect(spaRegex.test('/llms.txt')).toBe(false)
+    expect(spaRegex.test('/robots.txt')).toBe(false)
+  })
+
+  it('verifies HMAC signatures, enforces T1-T3 license rights, issues/verifies lic1 tokens, handles idempotency, and supports revocation', async () => {
+    const signingSecret = 'test-signing-secret-32-chars-minimum!!'
+    const webhookSecret = 'test-license-webhook-hmac-secret-32c!!'
+
+    // 1. Unconfigured LICENSE_WEBHOOK_SECRET returns 503 with missing_env
+    const unconfiguredHandler = createAuditApiHandler({
+      env: { AUDIT_SIGNING_SECRET: signingSecret },
+    })
+    const unconfCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/webhooks/license',
+      body: JSON.stringify({ order_id: 'ORD-001', tier: 'T1', buyer_email: 'buyer@example.com' }),
+    })
+    await unconfiguredHandler(unconfCall.req, unconfCall.res)
+    expect(unconfCall.getStatus()).toBe(503)
+    expect(unconfCall.getJson().missing_env).toEqual(['LICENSE_WEBHOOK_SECRET'])
+
+    const deliveredEvents: Array<Record<string, unknown>> = []
+    const handler = createAuditApiHandler({
+      env: {
+        AUDIT_SIGNING_SECRET: signingSecret,
+        LICENSE_WEBHOOK_SECRET: webhookSecret,
+        LICENSE_DELIVERY_WEBHOOK_URL: 'https://hooks.legacya.internal/license-delivery',
+      },
+      fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        deliveredEvents.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>)
+        return new Response('{"ok":true}', { status: 200 })
+      }) as typeof fetch,
+    })
+
+    // 2. Rejects tampered/missing signature with 401
+    const rawT2Body = JSON.stringify({
+      order_id: 'ORD-T2-20261209-01',
+      tier: 'T2',
+      license_rights: 'capped_plr',
+      product_code: 'legacya-core-bundle-v1',
+      buyer_name: 'Rina Wijaya',
+      buyer_email: 'rina@wijaya.co.id',
+      whatsapp: '0813-9988-7766',
+      payment_provider: 'mayar',
+      amount_idr: 499000,
+    })
+    const badSigCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/webhooks/license',
+      body: rawT2Body,
+      headers: { 'x-legacya-signature': 'sha256=deadbeef' },
+    })
+    await handler(badSigCall.req, badSigCall.res)
+    expect(badSigCall.getStatus()).toBe(401)
+
+    // 3. Rejects Stock / invalid tier or mismatched tier rights with 422
+    const invalidTierBody = JSON.stringify({
+      order_id: 'ORD-STOCK-01',
+      tier: 'STOCK',
+      buyer_email: 'rina@wijaya.co.id',
+    })
+    const invalidTierSig = signLicenseWebhookPayload(invalidTierBody, webhookSecret)
+    const invalidTierCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/webhooks/license',
+      body: invalidTierBody,
+      headers: { 'x-legacya-signature': invalidTierSig },
+    })
+    await handler(invalidTierCall.req, invalidTierCall.res)
+    expect(invalidTierCall.getStatus()).toBe(422)
+
+    const mismatchBody = JSON.stringify({
+      order_id: 'ORD-T1-MISMATCH',
+      tier: 'T1',
+      license_rights: 'whitelabel',
+      buyer_email: 'rina@wijaya.co.id',
+    })
+    const mismatchCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/webhooks/license',
+      body: mismatchBody,
+      headers: { 'x-legacya-signature': signLicenseWebhookPayload(mismatchBody, webhookSecret) },
+    })
+    await handler(mismatchCall.req, mismatchCall.res)
+    expect(mismatchCall.getStatus()).toBe(422)
+
+    // 4. Valid timestamped HMAC signature issues signed T2 lic1.* token and normalizes WA E.164
+    const nowSec = Math.floor(Date.now() / 1000)
+    const validT2Sig = signLicenseWebhookPayload(rawT2Body, webhookSecret, nowSec)
+    expect(verifyLicenseWebhookSignature(rawT2Body, validT2Sig, webhookSecret)).toBe(true)
+
+    const issueT2Call = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/webhooks/license',
+      body: rawT2Body,
+      headers: { 'x-legacya-signature': validT2Sig },
+    })
+    await handler(issueT2Call.req, issueT2Call.res)
+    expect(issueT2Call.getStatus()).toBe(201)
+    const issuedT2 = issueT2Call.getJson()
+    expect(issuedT2.data.tier).toBe('T2')
+    expect(issuedT2.data.license_rights).toBe('capped_plr')
+    expect(issuedT2.data.whatsapp_e164).toBe('+6281399887766')
+    expect(issuedT2.data.expires_at).toBeNull()
+    expect(issuedT2.data.license_token).toMatch(/^lic1\./)
+    expect(issuedT2.meta.idempotent_replay).toBe(false)
+    expect(deliveredEvents).toHaveLength(1)
+    expect(deliveredEvents[0].event).toBe('license.issued')
+
+    // 5. Replay with same order_id is idempotent (200, same license_id, no duplicate delivery webhook)
+    const replayCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/webhooks/license',
+      body: rawT2Body,
+      headers: { 'x-legacya-signature': validT2Sig },
+    })
+    await handler(replayCall.req, replayCall.res)
+    expect(replayCall.getStatus()).toBe(200)
+    expect(replayCall.getJson().meta.idempotent_replay).toBe(true)
+    expect(replayCall.getJson().data.license_id).toBe(issuedT2.data.license_id)
+    expect(deliveredEvents).toHaveLength(1)
+
+    // 6. T3 B2B Retainer defaults to 30-day expiry and whitelabel/b2b_retainer rights
+    const rawT3Body = JSON.stringify({
+      order_id: 'ORD-T3-B2B-01',
+      tier: 't3',
+      license_rights: 'whitelabel',
+      buyer_email: 'cto@enterprise.co.id',
+    })
+    const issueT3Call = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/webhooks/license',
+      body: rawT3Body,
+      headers: { 'x-legacya-signature': signLicenseWebhookPayload(rawT3Body, webhookSecret) },
+    })
+    await handler(issueT3Call.req, issueT3Call.res)
+    expect(issueT3Call.getStatus()).toBe(201)
+    expect(issueT3Call.getJson().data.tier).toBe('T3')
+    expect(issueT3Call.getJson().data.expires_at).toBeTruthy()
+    expect(signLicenseToken(verifyLicenseToken(issueT3Call.getJson().data.license_token, signingSecret)!, signingSecret)).toMatch(/^lic1\./)
+
+    // 7. GET /api/v1/licenses/verify validates active token and rejects after revocation
+    const licToken: string = issuedT2.data.license_token
+    expect(verifyLicenseToken(licToken, signingSecret)?.order_id).toBe('ORD-T2-20261209-01')
+    expect(verifyLicenseToken(licToken, 'wrong-secret')).toBeNull()
+
+    const verifyOk = createMockReqRes({
+      method: 'GET',
+      url: `/api/v1/licenses/verify?token=${encodeURIComponent(licToken)}`,
+    })
+    await handler(verifyOk.req, verifyOk.res)
+    expect(verifyOk.getStatus()).toBe(200)
+    expect(verifyOk.getJson().valid).toBe(true)
+    expect(verifyOk.getJson().data.tier).toBe('T2')
+
+    // Revoke order_id via signed webhook event
+    const revokeBody = JSON.stringify({
+      event: 'license.revoked',
+      order_id: 'ORD-T2-20261209-01',
+    })
+    const revokeCall = createMockReqRes({
+      method: 'POST',
+      url: '/api/v1/webhooks/license',
+      body: revokeBody,
+      headers: { 'x-legacya-signature': signLicenseWebhookPayload(revokeBody, webhookSecret) },
+    })
+    await handler(revokeCall.req, revokeCall.res)
+    expect(revokeCall.getStatus()).toBe(200)
+    expect(revokeCall.getJson().data.status).toBe('revoked')
+
+    const verifyRevoked = createMockReqRes({
+      method: 'GET',
+      url: '/api/v1/licenses/verify',
+      headers: { 'x-license-token': licToken },
+    })
+    await handler(verifyRevoked.req, verifyRevoked.res)
+    expect(verifyRevoked.getStatus()).toBe(403)
+    expect(verifyRevoked.getJson().status).toBe('revoked')
   })
 })
